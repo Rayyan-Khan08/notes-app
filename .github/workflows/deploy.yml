@@ -1,0 +1,59 @@
+name: Build and deploy
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  id-token: write   # lets the job request an OIDC token for AWS
+  contents: read
+
+env:
+  AWS_REGION: us-east-1
+  ECR_REPOSITORY: notes-app
+  S3_BUCKET: notes-app-deploy-654654580116
+  CODEDEPLOY_APP: notes-app
+  CODEDEPLOY_GROUP: notes-dg
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out code
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::654654580116:role/notes-github-actions-role
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Log in to ECR
+        id: ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Build and push image
+        run: |
+          IMAGE_URI="${{ steps.ecr.outputs.registry }}/${ECR_REPOSITORY}:${GITHUB_SHA}"
+          docker build -t "$IMAGE_URI" .
+          docker push "$IMAGE_URI"
+          echo "IMAGE_URI=$IMAGE_URI" > deploy/image.env
+
+      - name: Create and upload deployment bundle
+        run: |
+          chmod +x deploy/scripts/*.sh
+          cd deploy
+          zip -r "../bundle-${GITHUB_SHA}.zip" .
+          cd ..
+          aws s3 cp "bundle-${GITHUB_SHA}.zip" "s3://${S3_BUCKET}/bundle-${GITHUB_SHA}.zip"
+
+      - name: Trigger CodeDeploy and wait
+        run: |
+          DEPLOYMENT_ID=$(aws deploy create-deployment \
+            --application-name "$CODEDEPLOY_APP" \
+            --deployment-group-name "$CODEDEPLOY_GROUP" \
+            --s3-location bucket="$S3_BUCKET",key="bundle-${GITHUB_SHA}.zip",bundleType=zip \
+            --query deploymentId --output text)
+          echo "Deployment: $DEPLOYMENT_ID"
+          aws deploy wait deployment-successful --deployment-id "$DEPLOYMENT_ID"
+          echo "Deployment succeeded."
